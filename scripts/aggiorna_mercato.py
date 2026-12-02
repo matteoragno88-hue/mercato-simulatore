@@ -2,7 +2,6 @@
 """Aggiorna mercato.json con PUN orario (pun-oggi.it) e PSV giornaliero (quifinanza.it).
 Versione migliorata (25/11/2026):
  - il PUN viene salvato sia quando la pagina mostra OGGI sia quando mostra già DOMANI (dopo le 13 il GME pubblica il giorno dopo);
- - il PSV mensile del mese appena chiuso, se manca il dato ufficiale, viene calcolato come media dei giorni (segnato come stima);
  - se una fonte non risponde o i dati non sono plausibili, quel dato viene saltato (come prima).
 Solo libreria standard."""
 import json, re, html, datetime, urllib.request
@@ -63,18 +62,11 @@ try:
 except Exception as e:
     log.append('PSV errore: %s' % e)
 
-# --- PSV mensile del mese chiuso: se manca il dato ufficiale, media dei giorni disponibili (stima)
-try:
-    primo = oggi.replace(day=1); mese_prec = (primo - datetime.timedelta(days=1))
-    chiave = mese_prec.strftime('%Y-%m')
-    P = m.setdefault('mercato_psv', {})
-    if chiave not in P:
-        vals = [v['psv'] for k, v in G.items() if k.startswith(chiave) and isinstance(v, dict) and num(v.get('psv'), 0.1, 5)]
-        if len(vals) >= 15:
-            P[chiave] = {'valore': round(sum(vals) / len(vals), 6), 'fonte': 'stima: media PSV giornalieri quifinanza.it (%d giorni)' % len(vals)}
-            log.append('PSV mensile stimato ' + chiave)
-except Exception as e:
-    log.append('PSV mensile errore: %s' % e)
+# --- 02/12/2026: niente mesi stimati. Un PSV mensile senza il PUN dello stesso mese faceva scegliere al gestionale un mese incompleto
+#     e spariva la luce variabile. Restano solo i valori mensili ufficiali; qui si tolgono le stime gia' inserite.
+P = m.get('mercato_psv', {})
+for k in [k for k, v in P.items() if isinstance(v, dict) and str(v.get('fonte', '')).startswith('stima: media PSV giornalieri')]:
+    del P[k]; log.append('tolta stima PSV ' + k)
 
 for k, v in G.items():
     if v: v['fonte'] = 'pun-oggi.it (GME MGP) / quifinanza.it'
