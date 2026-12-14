@@ -6,6 +6,11 @@ on:
     # un giro di notte per sicurezza
     - cron: '40 23 * * *'
   workflow_dispatch:
+    inputs:
+      verifica:
+        description: 'Solo prova, non salva (mese AAAA-MM, vuoto = giro normale)'
+        required: false
+        default: ''
 permissions:
   contents: write
 concurrency:
@@ -19,7 +24,11 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
+      - name: Libreria per leggere il PDF del GME
+        run: pip install pypdf
       - name: Aggiorna mercato.json
+        env:
+          VERIFICA: ${{ github.event.inputs.verifica }}
         run: python scripts/aggiorna_mercato.py
       - name: Salva se cambiato
         run: |
