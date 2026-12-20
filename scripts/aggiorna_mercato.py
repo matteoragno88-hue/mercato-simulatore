@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
-"""Aggiorna mercato.json con PUN orario (pun-oggi.it) e PSV giornaliero (quifinanza.it).
+"""Aggiorna mercato.json con PUN orario e PSV giornaliero.
+20/12/2026: fonte principale = API ufficiali GME (esiti MGP e MGP-GAS); pun-oggi.it e quifinanza.it solo di riserva.
+Il controllo finale (giorni mancanti o copiati) e' in scripts/controlla_mercato.py.
 Versione migliorata (25/11/2026):
  - il PUN viene salvato sia quando la pagina mostra OGGI sia quando mostra già DOMANI (dopo le 13 il GME pubblica il giorno dopo);
  - se una fonte non risponde o i dati non sono plausibili, quel dato viene saltato (come prima).
@@ -20,26 +22,126 @@ m = json.load(open('mercato.json', encoding='utf8'))
 G = m.setdefault('mercato_giornaliero', {})
 log = []
 
-# --- PUN orario (oggi oppure domani, secondo la data che la pagina mostra)
-try:
-    h = get('https://pun-oggi.it/')
-    t = re.search(r'<title>PUN oggi,\s*(\d{1,2})\s+([a-zà]+)', h, re.I)
-    data_pag = None
-    if t:
-        for cand in (oggi, domani):
-            if int(t.group(1)) == cand.day and MESI[cand.month - 1] == t.group(2).lower():
-                data_pag = cand
-    vals = {int(a): float(b.replace('.', '').replace(',', '.')) / 1000
-            for a, b in re.findall(r'data-strip="(\d+)"\s+title="[^"]*·\s*([\d.]+,\d+)\s*€/MWh"', h)}
-    po = [round(vals[i], 5) for i in range(24)] if len(vals) == 24 else None
-    if data_pag and po and all(num(x, 0, 1.5) for x in po):
-        d = G.setdefault(data_pag.isoformat(), {}); d['punOrario'] = po; log.append('PUN orario ' + data_pag.isoformat())
-    else:
-        log.append('PUN saltato (data/valori non validi)')
-except Exception as e:
-    log.append('PUN errore: %s' % e)
+# --- 20/12/2026: FONTE UFFICIALE GME (stesse API usate dal sito gme.mercatoelettrico.org).
+#     Prima il PUN veniva da pun-oggi.it: dopo le 13 la home mostra gia' i valori di DOMANI ma il titolo dice ancora OGGI,
+#     quindi molti giorni erano salvati con i valori del giorno dopo (es. 2-6/12, 15-19/12) e alcuni risultavano doppi.
+#     Il PSV veniva da quifinanza.it, la cui tabella e' ferma all'11/12: da li' in poi nessun PSV.
+#     Ora: PUN orario = esiti MGP GME (zona PUN, granularita' oraria); PSV giornaliero = esiti MGP-GAS GME,
+#     media ponderata sui volumi dei prodotti giornalieri del giorno + prodotto weekend (volume diviso sui 2 giorni),
+#     convertita in €/Smc con 0,0107 (stesso metodo con cui quifinanza dava i valori 1-11/12: coincidono al millesimo).
+import http.cookiejar
+FONTE_PUN_GME = 'GME esiti MGP, PUN orario'
+FONTE_PSV_GME = 'GME esiti MGP-GAS (media ponderata prodotti giornalieri + weekend, x0,0107 €/Smc)'
 
-# --- PSV giornaliero (tabella ultimi giorni: recupera anche i giorni saltati)
+def gme_sessione(pagina):
+    cj = http.cookiejar.CookieJar()
+    op = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(cj))
+    r = urllib.request.Request(pagina, headers={'User-Agent': UA_BROWSER, 'Accept-Language': 'it-IT,it;q=0.9'})
+    h = op.open(r, timeout=40).read().decode('utf8', 'replace')
+    tok = re.search(r'name="__RequestVerificationToken"[^>]*value="([^"]+)"', h)
+    mod = re.search(r'"ModuleId":(\d+),[^<]*?"routingWebAPI":"([^"]+)","TabId":(\d+)', h)
+    if not tok or not mod: raise RuntimeError('pagina GME senza token/modulo')
+    def api(metodo, **par):
+        u = 'https://gme.mercatoelettrico.org' + mod.group(2) + metodo + '?' + '&'.join('%s=%s' % kv for kv in par.items())
+        rq = urllib.request.Request(u, headers={'User-Agent': UA_BROWSER, 'Accept': 'application/json', 'ModuleId': mod.group(1),
+                                                'TabId': mod.group(3), 'RequestVerificationToken': tok.group(1), 'Referer': pagina})
+        return json.loads(op.open(rq, timeout=40).read().decode('utf8'))
+    return api
+UA_BROWSER = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120 Safari/537.36'
+def iso(s): s = str(s); return '%s-%s-%s' % (s[:4], s[4:6], s[6:8])
+inizio_finestra = (oggi.replace(day=1) - datetime.timedelta(days=1)).replace(day=1)   # primo giorno del mese scorso
+pun_gme_ok = set()
+
+# --- PUN orario ufficiale GME (dal 1° del mese scorso fino a domani; domani esce verso le 13)
+try:
+    api = gme_sessione('https://gme.mercatoelettrico.org/it-it/Home/Esiti/Elettricita/MGP/Esiti/PUN')
+    righe = api('item/GetMEPrezzi', DataInizio=inizio_finestra.strftime('%Y%m%d'), DataFine=domani.strftime('%Y%m%d'),
+                Granularita='h', Mercato='MGP', Zona='PUN', Tipologia='PUN')
+    ore = {}
+    for x in righe:
+        ore.setdefault(iso(x['df']), {})[int(x['h'])] = float(x['p']) / 1000
+    for k, hh in sorted(ore.items()):
+        n = len(hh); v = [hh[i] for i in sorted(hh)]
+        if n == 25: v = v[:2] + [(v[2] + v[3]) / 2] + v[4:]      # giorno del cambio ora (ottobre): 25 ore -> 24
+        elif n == 23: v = v[:2] + [v[1]] + v[2:]                # cambio ora di marzo: 23 ore -> 24
+        if len(v) != 24 or not all(num(p, 0, 1.5) for p in v): log.append('PUN GME %s scartato (%d ore)' % (k, n)); continue
+        v = [round(p, 5) for p in v]
+        d = G.setdefault(k, {})
+        if d.get('punOrario') != v and d.get('punOrario'): log.append('PUN %s corretto con GME' % k)
+        d['punOrario'] = v; d['fontePun'] = FONTE_PUN_GME; pun_gme_ok.add(k)
+    log.append('PUN GME: %d giorni (ultimo %s)' % (len(pun_gme_ok), max(pun_gme_ok) if pun_gme_ok else '-'))
+except Exception as e:
+    log.append('PUN GME errore: %s' % e)
+
+# --- Riserva PUN (solo se il GME non risponde): pun-oggi.it, ma SOLO per giorni mancanti e con 3 controlli:
+#     data nel titolo = giorno voluto, media nel titolo = media dei valori orari, valori diversi da tutti gli altri giorni salvati.
+def pun_oggi_riserva(url, giorno, parola):
+    if giorno.isoformat() in pun_gme_ok or (G.get(giorno.isoformat()) or {}).get('punOrario'): return
+    try:
+        h = get(url)
+        t = re.search(r'<title>PUN %s,\s*(\d{1,2})\s+([a-zà]+):\s*([\d.]+,\d+)' % parola, h, re.I)
+        if not t or int(t.group(1)) != giorno.day or t.group(2).lower() != MESI[giorno.month - 1]:
+            log.append('riserva PUN %s: data della pagina diversa' % giorno); return
+        vals = {int(a): float(b.replace('.', '').replace(',', '.')) / 1000
+                for a, b in re.findall(r'data-strip="(\d+)"\s+title="[^"]*·\s*([\d.]+,\d+)\s*€/MWh"', h)}
+        if len(vals) != 24: return
+        po = [round(vals[i], 5) for i in range(24)]
+        media_tit = float(t.group(3).replace('.', '').replace(',', '.')) / 1000
+        if abs(sum(po) / 24 - media_tit) > 0.0006:
+            log.append('riserva PUN %s: media del titolo diversa dai valori orari, scartato' % giorno); return
+        if any(isinstance(v, dict) and v.get('punOrario') == po for v in G.values()):
+            log.append('riserva PUN %s: valori uguali a un altro giorno, scartato' % giorno); return
+        if all(num(x, 0, 1.5) for x in po):
+            d = G.setdefault(giorno.isoformat(), {}); d['punOrario'] = po; d['fontePun'] = 'pun-oggi.it (riserva, GME non raggiungibile)'
+            log.append('PUN %s da riserva pun-oggi.it' % giorno)
+    except Exception as e:
+        log.append('riserva PUN errore: %s' % e)
+if not pun_gme_ok:
+    pun_oggi_riserva('https://pun-oggi.it/pun-ieri/', oggi - datetime.timedelta(days=1), 'ieri')
+    pun_oggi_riserva('https://pun-oggi.it/', oggi, 'oggi')
+
+# --- PSV giornaliero ufficiale GME MGP-GAS: tutti i giorni del mese in corso fino a oggi + giorni mancanti del mese scorso
+def settimana_iso_weekend(y, w):
+    lun = datetime.date.fromisocalendar(y, w, 1)
+    return [lun + datetime.timedelta(days=5), lun + datetime.timedelta(days=6)]
+psv_gme_ok = set()
+try:
+    giorni = [oggi.replace(day=1) + datetime.timedelta(days=i) for i in range(oggi.day)]
+    dd = inizio_finestra
+    while dd < oggi.replace(day=1):
+        if not num((G.get(dd.isoformat()) or {}).get('psv'), 0.1, 5): giorni.append(dd)
+        dd += datetime.timedelta(days=1)
+    sessioni = sorted({g - datetime.timedelta(days=i) for g in giorni for i in range(1, 5)})
+    api = gme_sessione('https://gme.mercatoelettrico.org/it-it/Home/Esiti/Gas/MGP-GAS/Esiti')
+    acc, lette = {}, set()
+    for s in sessioni:
+        try:
+            r = api('item/GetGasEsitiMGAS', DataSessione=s.strftime('%Y%m%d'), Mercato='MGP')
+        except Exception:
+            continue
+        if not isinstance(r, list): continue
+        lette.add(s)
+        for x in r:
+            p, vol, prod = x.get('prezzoRiferimento'), x.get('volumiMWh'), str(x.get('prodotto', ''))
+            if p is None or not vol: continue
+            g1 = re.fullmatch(r'MGP-(\d{4}-\d\d-\d\d)', prod); g2 = re.fullmatch(r'WE-(\d{4})-(\d+)', prod)
+            if g1: per = [(datetime.date.fromisoformat(g1.group(1)), vol)]
+            elif g2: per = [(g, vol / 2) for g in settimana_iso_weekend(int(g2.group(1)), int(g2.group(2)))]
+            else: continue
+            for g, v in per:
+                a = acc.setdefault(g, [0.0, 0.0]); a[0] += float(p) * v; a[1] += v
+    for g in giorni:
+        # il giorno si scrive solo se tutte le sessioni dei 4 giorni prima sono state lette (niente medie a meta')
+        if g not in acc or any((g - datetime.timedelta(days=i)) not in lette for i in range(1, 5)): continue
+        v = round(acc[g][0] / acc[g][1] * 0.0107, 5)
+        if not num(v, 0.1, 5): continue
+        d = G.setdefault(g.isoformat(), {})
+        d['psv'] = v; d['fontePsv'] = FONTE_PSV_GME; psv_gme_ok.add(g.isoformat())
+    log.append('PSV GME: %d giorni (ultimo %s)' % (len(psv_gme_ok), max(psv_gme_ok) if psv_gme_ok else '-'))
+except Exception as e:
+    log.append('PSV GME errore: %s' % e)
+
+# --- Riserva PSV (solo giorni non coperti dal GME): tabella quifinanza.it, mai sopra un valore GME
 try:
     h = get('https://quifinanza.it/osservatorio-prezzi/prezzo-psv-gas-oggi/919996/amp/')
     t = html.unescape(re.sub(r'<[^>]+>', ' ', re.sub(r'<script.*?</script>|<style.*?</style>', '', h, flags=re.S)))
@@ -56,9 +158,10 @@ try:
         except ValueError: continue
         v = float(v.replace(',', '.'))
         if not num(v, 0.1, 5) or k > domani: continue
+        if k.isoformat() in psv_gme_ok or k > oggi: continue
         d = G.setdefault(k.isoformat(), {})
-        if 'psv' not in d or (oggi - k).days <= 5: d['psv'] = v; n += 1
-    log.append('PSV: %d giorni' % n)
+        if 'psv' not in d: d['psv'] = v; d['fontePsv'] = 'quifinanza.it (riserva)'; n += 1
+    log.append('PSV riserva quifinanza: %d giorni' % n)
 except Exception as e:
     log.append('PSV errore: %s' % e)
 
@@ -170,7 +273,10 @@ except Exception as e:
     log.append('mesi automatici errore: %s' % e)
 
 for k, v in G.items():
-    if v: v['fonte'] ='pun-oggi.it (GME MGP) / quifinanza.it'
+    if v:
+        f = [x for x in (v.get('fontePun') or ('pun-oggi.it' if v.get('punOrario') else ''),
+                         v.get('fontePsv') or ('quifinanza.it' if v.get('psv') is not None else '')) if x]
+        v['fonte'] = ' / '.join(dict.fromkeys(f))
 G = {k: v for k, v in G.items() if v}
 lim = (oggi - datetime.timedelta(days=60)).isoformat()
 m['mercato_giornaliero'] = {k: v for k, v in G.items() if k >= lim}
