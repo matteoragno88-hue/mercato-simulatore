@@ -3,6 +3,9 @@ on:
   schedule:
     # ogni ora dalle 6:10 alle 20:10 UTC (7:10–21:10 ora italiana d'inverno): se GitHub salta un giro, lo recupera il giro dopo
     - cron: '10 6-20 * * *'
+    # giri fissi in piu' alle 12:00 e alle 18:00 ora italiana d'inverno (11 e 17 UTC): il PUN di domani esce verso le 13
+    - cron: '0 11 * * *'
+    - cron: '0 17 * * *'
     # un giro di notte per sicurezza
     - cron: '40 23 * * *'
   workflow_dispatch:
@@ -13,6 +16,7 @@ on:
         default: ''
 permissions:
   contents: write
+  issues: write
 concurrency:
   group: aggiorna-mercato
   cancel-in-progress: false
@@ -38,4 +42,21 @@ jobs:
             git add mercato.json
             git commit -m "Aggiornamento PUN/PSV $(date -u +%F' '%H:%M)"
             git push
+          fi
+      # 20/12/2026: controllo automatico. Se manca un giorno (PUN o PSV) o un PUN e' copiato dal giorno prima:
+      # il giro FALLISCE (GitHub manda la mail al proprietario) e si apre/aggiorna la segnalazione nel repository.
+      # Quando tutto torna a posto la segnalazione si chiude da sola.
+      - name: Controllo dati (giorni mancanti o copiati)
+        if: ${{ github.event.inputs.verifica == '' || github.event.inputs.verifica == null }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TITOLO: 'PUN/PSV: dati mancanti o copiati'
+        run: |
+          N=$(gh issue list --repo "$GITHUB_REPOSITORY" --state open --search "\"$TITOLO\" in:title" --json number --jq '.[0].number // empty')
+          if python scripts/controlla_mercato.py; then
+            if [ -n "$N" ]; then gh issue close "$N" --repo "$GITHUB_REPOSITORY" --comment "Controllo OK il $(TZ=Europe/Rome date '+%d/%m/%Y %H:%M'): dati completi."; fi
+          else
+            if [ -n "$N" ]; then gh issue edit "$N" --repo "$GITHUB_REPOSITORY" --body-file controllo.txt
+            else gh issue create --repo "$GITHUB_REPOSITORY" --title "$TITOLO" --body-file controllo.txt; fi
+            exit 1
           fi
